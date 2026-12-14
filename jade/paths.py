@@ -17,7 +17,9 @@ def _from_env(var, default):
 
 
 DATASET_DIR = _from_env("JADE_DATASET_PATH", EXPERIMENTS_DIR / "sbi_lens_full")
-WANDB_DIR = _from_env("JADE_WANDB_DIR", EXPERIMENTS_DIR / "wandb")
+# Read-only store of the runs worth keeping; training writes new runs to wandb's
+# own ./wandb, not here.
+WANDB_DIR = _from_env("JADE_WANDB_DIR", REPO_ROOT / "saved_runs")
 RESULTS_DIR = _from_env("JADE_RESULTS_DIR", EXPERIMENTS_DIR / "results")
 FIGURES_DIR = _from_env("JADE_FIGURES_DIR", EXPERIMENTS_DIR / "figures")
 MCMC_REF_DIR = _from_env("JADE_MCMC_REF_DIR", EXPERIMENTS_DIR / "mcmc_log_normal")
