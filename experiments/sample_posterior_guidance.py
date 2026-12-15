@@ -17,6 +17,10 @@ shear, so it is mapped through the KS inversion first. That transform is a
 Fourier-space rotation, unitary on every mode except the mean, so the noise stays
 white with the same per-bin std and `sigma_lsst` carries over unchanged.
 
+A scale cut is optional: `--ell-max` (multipole, LensTools convention) or
+`--k-max` (cycles per pixel) removes every mode above the cut from both the
+observation and the forward model. Without either flag nothing is cut.
+
 Output is the same `.npz` schema as `sample_posterior.py`, so
 `plot_paper_figures.py` reads it directly.
 
@@ -24,6 +28,7 @@ Examples
 --------
     python sample_posterior_guidance.py --method mmps
     python sample_posterior_guidance.py --method dps --num-steps 512
+    python sample_posterior_guidance.py --method mmps --ell-max 1000
 """
 
 import argparse
@@ -39,7 +44,7 @@ from tqdm import tqdm
 
 from jade.flow import Denoiser, PosteriorDenoiser
 from jade.init import FIELD_MEAN, FIELD_STD, THETA_MEAN, THETA_STD, sigma_lsst
-from jade.lensing import ks93inv
+from jade.lensing import ell_to_k, k_to_ell, ks93inv, scale_cut
 from jade.nn import JADE_B_16
 from jade.paths import FIGURES_DIR, MCMC_REF_DIR, WANDB_DIR
 from jade.sampling import EulerSampler, HeunSampler
@@ -168,6 +173,15 @@ def main():
         help="Also apply the guidance update to theta (the complete first-order update). "
         "Off by default, matching the exps-branch prototype.",
     )
+    cut = parser.add_mutually_exclusive_group()
+    cut.add_argument(
+        "--ell-max",
+        type=float,
+        default=None,
+        help="Scale cut as a multipole (ell = 2 pi k / pixel size in rad; ell_min = 72, per-axis "
+        "Nyquist = 4608 on the 5 deg / 128 px maps). Default: no cut.",
+    )
+    cut.add_argument("--k-max", type=float, default=None, help="Scale cut in cycles per pixel (Nyquist 0.5).")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-batches", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
@@ -175,7 +189,10 @@ def main():
     parser.add_argument("--out", default=None, help="Defaults to FIGURES_DIR/posterior_<method>.npz")
     args = parser.parse_args()
 
-    out = args.out or str(FIGURES_DIR / f"posterior_{args.method}.npz")
+    k_max = ell_to_k(args.ell_max) if args.ell_max is not None else args.k_max
+    ell_max = k_to_ell(k_max) if k_max is not None else None
+    cut_tag = "" if k_max is None else f"_ellmax{ell_max:.0f}"
+    out = args.out or str(FIGURES_DIR / f"posterior_{args.method}{cut_tag}.npz")
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     print(jax.devices())
 
@@ -191,6 +208,10 @@ def main():
     gamma = shear_observation(obs)
     print(f"observation {np.shape(obs)} -> shear {gamma.shape}")
     print(f"sigma_gamma per bin: {np.array2string(np.asarray(sigma_lsst), precision=5)}")
+    if k_max is None:
+        print("scale cut: none")
+    else:
+        print(f"scale cut: ell <= {ell_max:.1f}  (k <= {k_max:.4f} cycles/pixel)")
 
     pdenoiser = PosteriorDenoiser(
         model=model,
@@ -204,6 +225,7 @@ def main():
         restart=args.gmres_restart,
         alpha_eps=args.alpha_eps,
         guide_cosmo=args.guide_cosmo,
+        k_max=k_max,
     )
     sampler_cls = EulerSampler if args.sampler == "euler" else HeunSampler
     sampler = sampler_cls(model=pdenoiser, num_steps=args.num_steps)
@@ -243,6 +265,10 @@ def main():
     np.savez(
         out,
         observation=np.asarray(obs),
+        # the convergence map with the same cut as the data the sampler saw
+        observation_cut=np.asarray(scale_cut(jnp.asarray(obs), k_max)),
+        k_max=np.nan if k_max is None else k_max,
+        ell_max=np.nan if ell_max is None else ell_max,
         theta_truth=np.asarray(ref["theta"]),
         mcmc_samples=np.asarray(mcmc_samples),
         reference_field=reference_field(jax.random.key(0)),

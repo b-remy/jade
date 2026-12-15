@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from jade.lensing import Operator
+from jade.lensing import Operator, scale_cut
 
 
 class Denoiser(nnx.Module):
@@ -131,6 +131,19 @@ class PosteriorDenoiser(Denoiser):
             ``exps``-branch prototype exactly: only the field is updated and
             theta is informed indirectly, through the guided field at
             subsequent steps.
+        k_max: scale cut, in cycles per pixel (Nyquist = 0.5); ``None``, the
+            default, applies no cut. Use :func:`jade.lensing.ell_to_k` to give
+            it as a multipole. The data and the forward model are both projected
+            onto ``|k| <= k_max`` by ``P`` (:func:`jade.lensing.scale_cut`), so
+            the likelihood is ``gamma_c = P A x + P n``. ``P n`` has the singular
+            covariance ``Sigma_y P``, but for white noise ``P`` commutes with
+            ``Sigma_y``, and keeping ``Sigma_y`` with ``A -> P A`` gives exactly
+            the likelihood of the retained modes: the residual and every Krylov
+            vector stay in ``range(P)``, where the solve is the reduced one, and
+            on the cut modes the operator is ``Sigma_y`` alone, well
+            conditioned. Exact for both methods, no approximation added. (A
+            spatially varying noise would not commute with ``P`` and would need
+            ``P Sigma_y P + (I - P)`` in place of ``Sigma_y``.)
     """
 
     def __init__(
@@ -146,6 +159,7 @@ class PosteriorDenoiser(Denoiser):
         restart: int = 20,
         alpha_eps: float = 1e-3,
         guide_cosmo: bool = False,
+        k_max: float | None = None,
     ):
         super().__init__(model, cfg)
 
@@ -172,7 +186,11 @@ class PosteriorDenoiser(Denoiser):
         self.alpha_eps = alpha_eps
         self.guide_cosmo = guide_cosmo
 
-        self.gamma = gamma
+        if k_max is not None and not k_max > 0:
+            raise ValueError(f"k_max must be positive (cycles per pixel) or None, got {k_max!r}")
+        self.k_max = None if k_max is None else float(k_max)
+        # The observation is cut once here; the forward model is cut in __call__.
+        self.gamma = scale_cut(jnp.asarray(gamma), self.k_max)
         # Broadcasts over the trailing tomographic-bin axis of gamma.
         self.cov_y = jnp.asarray(sigma_gamma) ** 2
 
@@ -191,10 +209,13 @@ class PosteriorDenoiser(Denoiser):
             cosmot,
         )
 
-        # A: JVP of the Kaiser & Squires operator at x_hat_0; At: its adjoint.
-        # Operator is linear (FIELD_MEAN is zero), so y == A(x).
-        y, A = jax.linearize(Operator, x)
-        At_ = jax.linear_transpose(Operator, x)
+        # A: JVP of the (scale-cut) Kaiser & Squires operator at x_hat_0; At: its
+        # adjoint. Operator is linear (FIELD_MEAN is zero), so y == A(x).
+        def forward(x_):
+            return scale_cut(Operator(x_), self.k_max)
+
+        y, A = jax.linearize(forward, x)
+        At_ = jax.linear_transpose(forward, x)
         At = lambda v: next(iter(At_(v)))  # noqa: E731
 
         zeros_cosmo = jnp.zeros_like(cosmo)
